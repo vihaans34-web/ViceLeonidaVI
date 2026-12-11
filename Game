@@ -1,0 +1,529 @@
+import math
+import random
+from dataclasses import dataclass, field
+import pygame
+
+WIDTH, HEIGHT = 1280, 720
+FPS = 60
+
+# World regions (top-down meters mapped 1:1 to pixels * scale)
+OCEAN_X = 950
+ISLAND_X, ISLAND_Y = 3400, 320
+ISLAND_RX, ISLAND_RY = 340, 280
+
+
+@dataclass
+class Vehicle:
+    kind: str  # 'car', 'hypercar', 'police', 'boat', 'plane'
+    name: str
+    x: float
+    y: float
+    angle: float = 0.0
+    speed: float = 0.0
+    altitude: float = 0.0
+    max_speed: float = 420.0
+    mph_scale: float = 0.36
+    health: float = 100.0
+    color: tuple = (244, 63, 94)
+    w: float = 42.0
+    h: float = 22.0
+    ai_timer: float = 0.0
+
+
+@dataclass
+class Bullet:
+    x: float
+    y: float
+    vx: float
+    vy: float
+    life: float = 0.85
+    from_police: bool = False
+
+
+@dataclass
+class Prop:
+    kind: str  # 'hydrant', 'lamp'
+    x: float
+    y: float
+    knocked: bool = False
+    angle: float = 0.0
+
+
+@dataclass
+class Building:
+    name: str
+    x: float
+    y: float
+    w: float
+    h: float
+    color: tuple
+    enterable: bool = False
+    door_side: str = "bottom"  # 'bottom' or 'left'
+
+
+class ViceLeonidaGame:
+    def __init__(self):
+        pygame.init()
+        self.screen = pygame.display.set_mode((WIDTH, HEIGHT))
+        pygame.display.set_caption("Vice Leonida VI - Python Edition")
+        self.clock = pygame.time.Clock()
+        self.font = pygame.font.SysFont("consolas", 18, bold=True)
+        self.big_font = pygame.font.SysFont("arial", 36, bold=True)
+
+        self.reset()
+
+    def reset(self):
+        self.px, self.py = 520.0, 480.0
+        self.p_angle = 0.0
+        self.health = 100.0
+        self.cash = 1500
+        self.wanted = 0
+        self.wanted_timer = 0.0
+        self.vehicle: Vehicle | None = None
+        self.discovered_hypercar = False
+        self.discovered_island = False
+        self.stash_collected = False
+        self.toast = ("Hijack a boat or plane east to reach Key Leonida Island!", 4.5)
+
+        self.bullets: list[Bullet] = []
+        self.fire_cd = 0.0
+
+        self.buildings = [
+            Building("Downtown Tower", 140, 140, 170, 140, (51, 65, 85)),
+            Building("Vice Customs (Enter)", 140, 420, 160, 130, (71, 85, 105), enterable=True),
+            Building("Ocean View Cafe (Enter)", 620, 440, 150, 120, (124, 58, 237), enterable=True),
+            Building("Shipping Yard Cover", 110, -140, 120, 45, (180, 83, 9)),
+            Building("Shipping Yard Cover 2", 250, -110, 45, 120, (14, 116, 144)),
+            Building("Key Leonida Villa (Enter)", ISLAND_X + 20, ISLAND_Y + 20, 140, 110, (217, 119, 6), enterable=True),
+        ]
+
+        # Knockable hydrants and streetlamps
+        self.props: list[Prop] = []
+        for x in range(200, 900, 180):
+            self.props.append(Prop("hydrant", x, 360))
+            self.props.append(Prop("lamp", x + 60, 620))
+
+        self.vehicles: list[Vehicle] = [
+            Vehicle("car", "Vapid Banshee", 580, 490, 0.0, max_speed=460, mph_scale=0.36, color=(244, 63, 94)),
+            Vehicle("car", "Leonida Cruiser", 380, 340, 1.57, max_speed=390, mph_scale=0.35, color=(56, 189, 248)),
+            # Hidden 295 MPH Hypercar behind NW shipping containers
+            Vehicle("hypercar", "Valkyrie Apex X-6", 185, -75, 0.3, max_speed=820, mph_scale=0.36, color=(34, 211, 238), w=46, h=22),
+            # Marina Pier Boats
+            Vehicle("boat", "Scarab 38 Offshore", 1060, 520, 0.0, max_speed=440, mph_scale=0.22, color=(248, 250, 252), w=54, h=22),
+            Vehicle("boat", "Leonida Jet-Skiff", 1120, 640, -0.2, max_speed=400, mph_scale=0.22, color=(251, 191, 36), w=48, h=20),
+            # Vice Beach Airstrip & Island Planes
+            Vehicle("plane", "Dodo Seaplane", 865, 80, -1.57, max_speed=640, mph_scale=0.34, color=(250, 204, 21), w=58, h=64),
+            Vehicle("plane", "Velum Bush Plane", 865, -80, 0.0, max_speed=680, mph_scale=0.35, color=(248, 113, 113), w=58, h=64),
+            Vehicle("plane", "Key Island Seaplane", ISLAND_X - 40, ISLAND_Y - 120, 3.14, max_speed=680, mph_scale=0.35, color=(52, 211, 153), w=58, h=64),
+            Vehicle("boat", "Villa Runabout", ISLAND_X - ISLAND_RX - 25, ISLAND_Y, 3.14, max_speed=440, mph_scale=0.22, color=(248, 250, 252), w=54, h=22),
+        ]
+
+        # NPC pedestrians
+        self.peds = [
+            {"x": random.randint(250, 820), "y": random.randint(150, 650), "ang": random.uniform(0, 6.28), "alive": True}
+            for _ in range(14)
+        ]
+
+    def is_on_island(self, x: float, y: float) -> bool:
+        dx = (x - ISLAND_X) / ISLAND_RX
+        dy = (y - ISLAND_Y) / ISLAND_RY
+        return dx * dx + dy * dy <= 1.0
+
+    def is_water(self, x: float, y: float) -> bool:
+        if x <= OCEAN_X:
+            return False
+        # Marina pier walkway
+        if 920 <= x <= 1110 and 495 <= y <= 535:
+            return False
+        # Key Leonida Island + west dock
+        if self.is_on_island(x, y):
+            return False
+        if ISLAND_X - ISLAND_RX - 70 <= x <= ISLAND_X - ISLAND_RX + 20 and ISLAND_Y - 18 <= y <= ISLAND_Y + 18:
+            return False
+        return True
+
+    def collides_building(self, x: float, y: float, radius: float, altitude: float = 0.0) -> bool:
+        if altitude > 26:
+            return False
+        for b in self.buildings:
+            if b.enterable:
+                # Hollow interior except perimeter walls, with a door opening on bottom
+                in_box = b.x - radius <= x <= b.x + b.w + radius and b.y - radius <= y <= b.y + b.h + radius
+                if not in_box:
+                    continue
+                inner = (b.x + 14 + radius <= x <= b.x + b.w - 14 - radius) and (
+                    b.y + 14 + radius <= y <= b.y + b.h - 14 - radius
+                )
+                door_gap = abs(x - (b.x + b.w / 2)) < 28 and y >= b.y + b.h - 22
+                if inner or door_gap:
+                    continue
+                return True
+            else:
+                if b.x - radius <= x <= b.x + b.w + radius and b.y - radius <= y <= b.y + b.h + radius:
+                    return True
+        return False
+
+    def try_hijack(self):
+        if self.vehicle is not None:
+            # Exit vehicle
+            v = self.vehicle
+            if v.kind == "plane" and v.altitude > 18:
+                self.toast = ("Land the plane before exiting!", 2.0)
+                return
+            self.px = v.x + math.cos(v.angle + math.pi / 2) * 34
+            self.py = v.y + math.sin(v.angle + math.pi / 2) * 34
+            self.vehicle = None
+            return
+
+        best = None
+        best_d = 68.0
+        for v in self.vehicles:
+            d = math.hypot(v.x - self.px, v.y - self.py)
+            if d < best_d:
+                best_d = d
+                best = v
+        if best:
+            self.vehicle = best
+            if best.kind == "hypercar" and not self.discovered_hypercar:
+                self.discovered_hypercar = True
+                self.cash += 2500
+                self.toast = ("Discovered Valkyrie Apex X-6 (295+ MPH)! +$2,500", 4.0)
+            else:
+                self.toast = (f"Hijacked {best.name}", 2.0)
+
+    def spawn_police(self):
+        if sum(1 for v in self.vehicles if v.kind == "police") >= min(3, self.wanted + 1):
+            return
+        ang = random.uniform(0, 6.28)
+        sx = min(OCEAN_X - 60, max(120, self.px + math.cos(ang) * 420))
+        sy = self.py + math.sin(ang) * 420
+        self.vehicles.append(
+            Vehicle("police", "Vice PD Interceptor", sx, sy, 0.0, max_speed=430, mph_scale=0.35, color=(30, 58, 138))
+        )
+
+    def update(self, dt: float):
+        keys = pygame.key.get_pressed()
+        mx, my = pygame.mouse.get_pos()
+
+        if self.toast[1] > 0:
+            self.toast = (self.toast[0], self.toast[1] - dt)
+        if self.fire_cd > 0:
+            self.fire_cd -= dt
+
+        if self.wanted > 0:
+            self.wanted_timer -= dt
+            if self.wanted_timer <= 0:
+                self.wanted = max(0, self.wanted - 1)
+                self.wanted_timer = 14.0
+
+        # Player update
+        if self.vehicle is None:
+            vx = (keys[pygame.K_d] or keys[pygame.K_RIGHT]) - (keys[pygame.K_a] or keys[pygame.K_LEFT])
+            vy = (keys[pygame.K_s] or keys[pygame.K_DOWN]) - (keys[pygame.K_w] or keys[pygame.K_UP])
+            in_water = self.is_water(self.px, self.py)
+            spd = 125.0 if in_water else 220.0
+            if vx or vy:
+                mag = math.hypot(vx, vy)
+                nx = self.px + (vx / mag) * spd * dt
+                ny = self.py + (vy / mag) * spd * dt
+                if not self.collides_building(nx, self.py, 12):
+                    self.px = nx
+                if not self.collides_building(self.px, ny, 12):
+                    self.py = ny
+
+            # Aim toward mouse cursor (player is rendered at screen center)
+            self.p_angle = math.atan2(my - HEIGHT / 2, mx - WIDTH / 2)
+
+            if pygame.mouse.get_pressed()[0] and self.fire_cd <= 0:
+                self.fire_cd = 0.22
+                bvx = math.cos(self.p_angle) * 780
+                bvy = math.sin(self.p_angle) * 780
+                self.bullets.append(Bullet(self.px + math.cos(self.p_angle) * 18, self.py + math.sin(self.p_angle) * 18, bvx, bvy))
+        else:
+            v = self.vehicle
+            throttle = (keys[pygame.K_w] or keys[pygame.K_UP]) - (keys[pygame.K_s] or keys[pygame.K_DOWN])
+            steer = (keys[pygame.K_d] or keys[pygame.K_RIGHT]) - (keys[pygame.K_a] or keys[pygame.K_LEFT])
+
+            if v.kind == "plane":
+                v.speed = max(-80.0, min(v.max_speed, v.speed + throttle * 340 * dt))
+                if throttle == 0:
+                    v.speed *= 0.992
+                if keys[pygame.K_SPACE] and v.speed > 130:
+                    v.altitude = min(140.0, v.altitude + 55.0 * dt)
+                elif keys[pygame.K_LSHIFT] or keys[pygame.K_RSHIFT]:
+                    v.altitude = max(0.0, v.altitude - 60.0 * dt)
+                elif v.speed < 110 and v.altitude > 0:
+                    v.altitude = max(0.0, v.altitude - 35.0 * dt)
+                turn_rate = 1.9 if v.altitude > 4 else 1.4
+                if abs(v.speed) > 25:
+                    v.angle += steer * turn_rate * dt
+            elif v.kind == "boat":
+                if self.is_water(v.x, v.y):
+                    v.speed = max(-140.0, min(v.max_speed, v.speed + throttle * 320 * dt))
+                else:
+                    v.speed *= 0.85
+                v.speed *= 0.985
+                if abs(v.speed) > 15:
+                    v.angle += steer * 2.3 * dt * (1 if v.speed >= 0 else -1)
+            else:
+                # Car / Hypercar
+                accel = 580.0 if v.kind == "hypercar" else 340.0
+                v.speed = max(-180.0, min(v.max_speed, v.speed + throttle * accel * dt))
+                if throttle == 0:
+                    v.speed *= 0.97
+                if abs(v.speed) > 15:
+                    v.angle += steer * 2.6 * dt * (1 if v.speed >= 0 else -1)
+
+            nx = v.x + math.cos(v.angle) * v.speed * dt
+            ny = v.y + math.sin(v.angle) * v.speed * dt
+
+            blocked = False
+            if v.kind == "boat" and not self.is_water(nx, ny):
+                blocked = True
+            elif v.kind in ("car", "hypercar") and self.is_water(nx, ny):
+                blocked = True
+            elif self.collides_building(nx, ny, 18, v.altitude):
+                blocked = True
+                v.health = max(10.0, v.health - abs(v.speed) * 0.03)
+
+            if blocked:
+                v.speed *= -0.25
+            else:
+                v.x, v.y = nx, ny
+
+            # Vice Customs repair bay
+            if v.kind != "boat" and 160 <= v.x <= 280 and 440 <= v.y <= 530 and v.health < 100:
+                v.health = 100.0
+                self.toast = ("Vehicle repaired at Vice Customs!", 2.5)
+
+            # Knock over hydrants and lamps
+            if v.altitude < 10 and abs(v.speed) > 70:
+                for p in self.props:
+                    if not p.knocked and math.hypot(p.x - v.x, p.y - v.y) < 28:
+                        p.knocked = True
+                        p.angle = v.angle
+
+            self.px, self.py = v.x, v.y
+            self.p_angle = v.angle
+
+        # Discover Key Leonida Island & Villa Stash
+        if not self.discovered_island and self.is_on_island(self.px, self.py):
+            self.discovered_island = True
+            self.cash += 5000
+            self.toast = ("Discovered Key Leonida Island! +$5,000", 4.5)
+        if not self.stash_collected and math.hypot(self.px - (ISLAND_X + 90), self.py - (ISLAND_Y + 75)) < 36:
+            self.stash_collected = True
+            self.cash += 1500
+            self.toast = ("Collected Villa Cash Stash! +$1,500", 3.5)
+
+        # Police AI
+        for v in self.vehicles:
+            if v.kind == "police" and v is not self.vehicle and self.wanted > 0:
+                dx, dy = self.px - v.x, self.py - v.y
+                dist = math.hypot(dx, dy)
+                target_ang = math.atan2(dy, dx)
+                diff = (target_ang - v.angle + math.pi) % (2 * math.pi) - math.pi
+                v.angle += max(-2.2 * dt, min(2.2 * dt, diff))
+                v.speed = min(v.max_speed, 260 + self.wanted * 35)
+                nx = v.x + math.cos(v.angle) * v.speed * dt
+                ny = v.y + math.sin(v.angle) * v.speed * dt
+                if not self.is_water(nx, ny) and not self.collides_building(nx, ny, 18):
+                    v.x, v.y = nx, ny
+                v.ai_timer -= dt
+                if dist < 340 and v.ai_timer <= 0:
+                    v.ai_timer = 1.1
+                    self.bullets.append(Bullet(v.x, v.y, math.cos(target_ang) * 580, math.sin(target_ang) * 580, from_police=True))
+
+        # Bullets
+        alive_bullets = []
+        for b in self.bullets:
+            b.x += b.vx * dt
+            b.y += b.vy * dt
+            b.life -= dt
+            if b.life <= 0 or self.collides_building(b.x, b.y, 3):
+                continue
+            if b.from_police:
+                if math.hypot(b.x - self.px, b.y - self.py) < 16:
+                    self.health -= 8
+                    if self.health <= 0:
+                        self.reset()
+                        return
+                    continue
+            else:
+                hit = False
+                for ped in self.peds:
+                    if ped["alive"] and math.hypot(b.x - ped["x"], b.y - ped["y"]) < 14:
+                        ped["alive"] = False
+                        self.cash += 75
+                        self.wanted = min(5, self.wanted + 1)
+                        self.wanted_timer = 16.0
+                        self.spawn_police()
+                        hit = True
+                        break
+                if hit:
+                    continue
+            alive_bullets.append(b)
+        self.bullets = alive_bullets
+
+    def world_to_screen(self, wx: float, wy: float) -> tuple[int, int]:
+        return int(wx - self.px + WIDTH / 2), int(wy - self.py + HEIGHT / 2)
+
+    def draw(self):
+        # Ocean base
+        self.screen.fill((3, 105, 161))
+        cx, cy = self.world_to_screen(0, 0)
+
+        # Mainland land & beach
+        pygame.draw.rect(self.screen, (30, 41, 59), (cx - 400, cy - 800, 1220, 2200))
+        pygame.draw.rect(self.screen, (194, 168, 120), (cx + 820, cy - 800, 130, 2200))
+
+        # Vice Beach Airstrip
+        ax, ay = self.world_to_screen(835, -160)
+        pygame.draw.rect(self.screen, (15, 23, 42), (ax, ay, 60, 320))
+        for ry in range(12, 310, 28):
+            pygame.draw.line(self.screen, (226, 232, 240), (ax + 30, ay + ry), (ax + 30, ay + ry + 14), 2)
+
+        # Marina Pier
+        px, py = self.world_to_screen(920, 495)
+        pygame.draw.rect(self.screen, (120, 85, 58), (px, py, 190, 40))
+
+        # Roads
+        for rx in (120, 360, 600):
+            sx, sy = self.world_to_screen(rx, -600)
+            pygame.draw.rect(self.screen, (51, 65, 85), (sx, sy, 56, 1800))
+        for ry in (100, 350, 600):
+            sx, sy = self.world_to_screen(-300, ry)
+            pygame.draw.rect(self.screen, (51, 65, 85), (sx, sy, 1140, 56))
+
+        # Key Leonida Island
+        ix, iy = self.world_to_screen(ISLAND_X - ISLAND_RX, ISLAND_Y - ISLAND_RY)
+        pygame.draw.ellipse(self.screen, (194, 168, 120), (ix, iy, ISLAND_RX * 2, ISLAND_RY * 2))
+        pygame.draw.ellipse(self.screen, (21, 128, 61), (ix + 45, iy + 40, ISLAND_RX * 2 - 90, ISLAND_RY * 2 - 80))
+        dx, dy = self.world_to_screen(ISLAND_X - ISLAND_RX - 70, ISLAND_Y - 18)
+        pygame.draw.rect(self.screen, (120, 85, 58), (dx, dy, 90, 36))
+        iax, iay = self.world_to_screen(ISLAND_X - 160, ISLAND_Y - 145)
+        pygame.draw.rect(self.screen, (15, 23, 42), (iax, iay, 280, 48))
+
+        # Villa Cash Stash
+        if not self.stash_collected:
+            stx, sty = self.world_to_screen(ISLAND_X + 90, ISLAND_Y + 75)
+            pygame.draw.circle(self.screen, (52, 211, 153), (stx, sty), 12)
+
+        # Hidden Hypercar Search Ring
+        if not self.discovered_hypercar:
+            hx, hy = self.world_to_screen(185, -75)
+            pygame.draw.circle(self.screen, (34, 211, 238), (hx, hy), 110, 2)
+
+        # Buildings
+        for b in self.buildings:
+            bx, by = self.world_to_screen(b.x, b.y)
+            if b.enterable:
+                pygame.draw.rect(self.screen, (15, 23, 42), (bx, by, b.w, b.h))
+                pygame.draw.rect(self.screen, b.color, (bx, by, b.w, b.h), 12)
+                pygame.draw.rect(self.screen, (15, 23, 42), (bx + b.w // 2 - 24, by + b.h - 14, 48, 16))
+            else:
+                pygame.draw.rect(self.screen, b.color, (bx, by, b.w, b.h))
+
+        # Hydrants & Lamps
+        for p in self.props:
+            sx, sy = self.world_to_screen(p.x, p.y)
+            col = (239, 68, 68) if p.kind == "hydrant" else (253, 224, 71)
+            if p.knocked:
+                pygame.draw.line(self.screen, col, (sx, sy), (sx + math.cos(p.angle) * 18, sy + math.sin(p.angle) * 18), 4)
+            else:
+                pygame.draw.circle(self.screen, col, (sx, sy), 6 if p.kind == "hydrant" else 5)
+
+        # Pedestrians
+        for ped in self.peds:
+            if ped["alive"]:
+                sx, sy = self.world_to_screen(ped["x"], ped["y"])
+                pygame.draw.circle(self.screen, (251, 191, 36), (sx, sy), 8)
+
+        # Vehicles (shadow scaled by altitude for planes)
+        for v in sorted(self.vehicles, key=lambda item: item.altitude):
+            sx, sy = self.world_to_screen(v.x, v.y)
+            if v.altitude > 2:
+                pygame.draw.ellipse(self.screen, (15, 23, 42), (sx - 22, sy - 10 + 18, 44, 20))
+            surf = pygame.Surface((int(v.w + 8), int(v.h + 8)), pygame.SRCALPHA)
+            draw_y = sy - int(v.altitude * 0.8)
+            if v.kind == "plane":
+                pygame.draw.rect(surf, v.color, (4, int(v.h / 2) - 4, int(v.w), 12), border_radius=4)
+                pygame.draw.rect(surf, (226, 232, 240), (int(v.w / 2) - 4, 4, 14, int(v.h)), border_radius=3)
+            elif v.kind == "boat":
+                pygame.draw.polygon(surf, v.color, [(4, 6), (v.w - 8, 4), (v.w + 4, v.h / 2 + 4), (v.w - 8, v.h + 2), (4, v.h)])
+            else:
+                pygame.draw.rect(surf, v.color, (4, 4, int(v.w), int(v.h)), border_radius=5)
+                pygame.draw.rect(surf, (15, 23, 42), (int(v.w * 0.55), 7, int(v.w * 0.25), int(v.h - 6)))
+            rot = pygame.transform.rotate(surf, -math.degrees(v.angle))
+            self.screen.blit(rot, rot.get_rect(center=(sx, draw_y)))
+
+        # Player on foot
+        if self.vehicle is None:
+            pygame.draw.circle(self.screen, (244, 63, 94), (WIDTH // 2, HEIGHT // 2), 11)
+            pygame.draw.circle(self.screen, (255, 255, 255), (WIDTH // 2, HEIGHT // 2), 11, 2)
+            # Transparent white circle reticle at mouse cursor
+            pygame.draw.circle(self.screen, (255, 255, 255), pygame.mouse.get_pos(), 7, 2)
+
+        # Bullets
+        for b in self.bullets:
+            sx, sy = self.world_to_screen(b.x, b.y)
+            pygame.draw.circle(self.screen, (253, 224, 71), (sx, sy), 3)
+
+        # HUD
+        hud_lines = [
+            f"CASH: ${self.cash:,}   HP: {int(self.health)}   STARS: {'*' * self.wanted or '0'}",
+            f"F: Enter/Exit  |  WASD: Move/Drive  |  SPACE/SHIFT: Plane Climb/Descend",
+        ]
+        if self.vehicle:
+            mph = int(abs(self.vehicle.speed) * self.vehicle.mph_scale)
+            extra = f"  ALT: {int(self.vehicle.altitude)}m" if self.vehicle.kind == "plane" else ""
+            hud_lines.append(f"{self.vehicle.name} — {mph} MPH{extra}")
+        for i, line in enumerate(hud_lines):
+            txt = self.font.render(line, True, (248, 250, 252))
+            self.screen.blit(txt, (16, 14 + i * 24))
+
+        if self.toast[1] > 0:
+            t_surf = self.font.render(self.toast[0], True, (253, 224, 71))
+            self.screen.blit(t_surf, (WIDTH // 2 - t_surf.get_width() // 2, 74))
+
+        # Minimap (Bottom-Left) with KEY compass indicator
+        mm_x, mm_y, mm_s = 16, HEIGHT - 166, 150
+        pygame.draw.rect(self.screen, (15, 23, 42), (mm_x, mm_y, mm_s, mm_s))
+        pygame.draw.rect(self.screen, (148, 163, 184), (mm_x, mm_y, mm_s, mm_s), 2)
+        scale = 0.04
+        # Ocean & Island on radar
+        ox = mm_x + mm_s // 2 + (OCEAN_X - self.px) * scale
+        if ox < mm_x + mm_s:
+            pygame.draw.rect(self.screen, (3, 105, 161), (max(mm_x + 2, ox), mm_y + 2, mm_x + mm_s - max(mm_x + 2, ox) - 2, mm_s - 4))
+        ix_m = mm_x + mm_s // 2 + (ISLAND_X - self.px) * scale
+        iy_m = mm_y + mm_s // 2 + (ISLAND_Y - self.py) * scale
+        if mm_x < ix_m < mm_x + mm_s and mm_y < iy_m < mm_y + mm_s:
+            pygame.draw.circle(self.screen, (34, 197, 94), (int(ix_m), int(iy_m)), 12)
+        else:
+            ang = math.atan2(iy_m - (mm_y + mm_s / 2), ix_m - (mm_x + mm_s / 2))
+            kx = int(mm_x + mm_s / 2 + math.cos(ang) * (mm_s / 2 - 14))
+            ky = int(mm_y + mm_s / 2 + math.sin(ang) * (mm_s / 2 - 14))
+            pygame.draw.circle(self.screen, (251, 191, 36), (kx, ky), 5)
+        pygame.draw.circle(self.screen, (244, 63, 94), (mm_x + mm_s // 2, mm_y + mm_s // 2), 4)
+
+        pygame.display.flip()
+
+    def run(self):
+        running = True
+        while running:
+            dt = min(0.05, self.clock.tick(FPS) / 1000.0)
+            for event in pygame.event.get():
+                if event.type == pygame.QUIT:
+                    running = False
+                elif event.type == pygame.KEYDOWN:
+                    if event.key in (pygame.K_f, pygame.K_e):
+                        self.try_hijack()
+                    elif event.key == pygame.K_r:
+                        self.reset()
+            self.update(dt)
+            self.draw()
+        pygame.quit()
+
+
+if __name__ == "__main__":
+    ViceLeonidaGame().run()
