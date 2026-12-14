@@ -22,6 +22,7 @@ import {
   MissionId,
   MissionState,
   RadioStation,
+  ShopkeeperSpawn,
   TimeOfDay,
   VehicleKind,
   WorldId,
@@ -117,6 +118,12 @@ interface HunterEntity {
   state: 'boating' | 'seeking' | 'fleeing_loot';
   carryingLoot: boolean;
   chatterTimer: number;
+}
+
+interface ShopkeeperEntity extends ShopkeeperSpawn {
+  rig: CharacterRig;
+  greeted: boolean;
+  seed: number;
 }
 
 const VEHICLE_NAMES: Record<VehicleKind, string[]> = {
@@ -309,6 +316,7 @@ export class ViceEngine {
   private vehicles: VehicleEntity[] = [];
   private peds: PedEntity[] = [];
   private hunters: HunterEntity[] = [];
+  private shopkeepers: ShopkeeperEntity[] = [];
   private particles: Particle[] = [];
   private skidMarks: SkidMark[] = [];
   private skidTimer = 0;
@@ -323,6 +331,9 @@ export class ViceEngine {
   private playTimeSinceStart = 0;
   private supplyCooldown = 0;
   private islandStashCooldown = 0;
+  private sprintBoostTimer = 0;
+  private bankCooldown = 0;
+  private villaCooldown = 0;
 
   // Treasure Chest & Chat state
   private treasureSpotIdx = 0;
@@ -506,9 +517,10 @@ export class ViceEngine {
     // Player Character
     this.rebuildPlayerRig();
 
-    // Vehicles, Peds, Rival Treasure Hunters & Live Treasure Chat
+    // Vehicles, Peds, Shopkeepers, Rival Treasure Hunters & Live Treasure Chat
     this.spawnInitialVehicles();
     this.spawnInitialPeds();
+    this.spawnInitialShopkeepers();
     this.spawnInitialHunters();
     this.seedInitialChat();
 
@@ -859,6 +871,128 @@ export class ViceEngine {
     });
   }
 
+  private spawnInitialShopkeepers(): void {
+    this.world.shopkeepers.forEach((sp, idx) => {
+      const rig = createCharacterMesh(
+        'shopkeeper',
+        this.textures.contactShadow,
+        sp.shirtColor,
+        idx * 17 + 11,
+        sp.apronColor
+      );
+      rig.group.position.set(sp.x, sp.y, sp.z);
+      rig.group.rotation.y = sp.heading;
+      this.scene.add(rig.group);
+      this.shopkeepers.push({
+        ...sp,
+        rig,
+        greeted: false,
+        seed: idx * 7 + 3,
+      });
+    });
+  }
+
+  private getNearestShopkeeper(): ShopkeeperEntity | null {
+    if (this.activeVehicle) return null;
+    let best: ShopkeeperEntity | null = null;
+    let bestD = 3.8 * 3.8;
+    for (const sk of this.shopkeepers) {
+      if (Math.abs(this.playerY - sk.y) > 1.8) continue;
+      const dSq = (sk.x - this.playerX) ** 2 + (sk.z - this.playerZ) ** 2;
+      if (dSq < bestD) {
+        bestD = dSq;
+        best = sk;
+      }
+    }
+    return best;
+  }
+
+  private interactWithShopkeeper(sk: ShopkeeperEntity): void {
+    this.audio.init();
+    if (sk.serviceType === 'medbay') {
+      if (this.health >= 100 && this.armor >= 100) {
+        this.showToast(`${sk.name}: You're already patched up and armored!`, 'emerald');
+        return;
+      }
+      const cost = this.cash >= 50 ? 50 : 0;
+      this.cash -= cost;
+      this.health = 100;
+      this.armor = 100;
+      this.audio.playChime(true);
+      this.showToast(
+        `${sk.name}: Full Health & Armor restored${cost > 0 ? ' (-$50)' : ' (On the house!)'}!`,
+        'emerald'
+      );
+    } else if (sk.serviceType === 'club') {
+      if (this.cash < 35) {
+        this.showToast(`${sk.name}: Tropical Mocktail is $35 — come back when you've got cash!`, 'amber');
+        return;
+      }
+      this.cash -= 35;
+      this.health = Math.min(100, this.health + 35);
+      this.armor = Math.min(100, this.armor + 25);
+      this.totalRespect += 25;
+      this.audio.playChime(true);
+      this.showToast(`${sk.name}: Served Vice Tropical Mocktail! +35 HP, +25 Armor & +25 Respect`, 'pink');
+    } else if (sk.serviceType === 'cafe') {
+      if (this.cash < 25) {
+        this.showToast(`${sk.name}: Cuban Espresso is $25 — grab some street cash first!`, 'amber');
+        return;
+      }
+      this.cash -= 25;
+      this.health = Math.min(100, this.health + 25);
+      this.sprintBoostTimer = 18;
+      this.audio.playChime(true);
+      this.showToast(`${sk.name}: Double Cuban Espresso! 18s Sprint Boost & +25 HP`, 'cyan');
+    } else if (sk.serviceType === 'bank') {
+      if (this.bankCooldown > 0) {
+        this.showToast(`${sk.name}: Next Apex Bank dividend ready in ${Math.ceil(this.bankCooldown)}s.`, 'amber');
+        return;
+      }
+      this.cash += 350;
+      this.bankCooldown = 45;
+      this.audio.playChime(true);
+      this.showToast(`${sk.name}: Apex Bank Vault Dividend claimed! +$350`, 'emerald');
+    } else if (sk.serviceType === 'villa') {
+      if (this.villaCooldown > 0) {
+        this.health = 100;
+        this.showToast(`${sk.name}: Island hospitality! Health topped up to 100.`, 'cyan');
+        return;
+      }
+      this.cash += 250;
+      this.health = 100;
+      this.armor = 100;
+      this.villaCooldown = 45;
+      this.audio.playChime(true);
+      this.showToast(`${sk.name}: Welcome to Key Leonida Villa! +$250 & Full Care Package`, 'emerald');
+    }
+    this.pushHud(true);
+  }
+
+  private updateShopkeepers(dt: number): void {
+    if (this.bankCooldown > 0) this.bankCooldown = Math.max(0, this.bankCooldown - dt);
+    if (this.villaCooldown > 0) this.villaCooldown = Math.max(0, this.villaCooldown - dt);
+    for (const sk of this.shopkeepers) {
+      const dx = this.playerX - sk.x;
+      const dz = this.playerZ - sk.z;
+      const dSq = dx * dx + dz * dz;
+      const nearby = !this.activeVehicle && dSq < 6.5 * 6.5 && Math.abs(this.playerY - sk.y) < 1.8;
+      const targetAngle = nearby ? Math.atan2(dx, dz) : sk.heading;
+      const curY = sk.rig.group.rotation.y;
+      const diff = Math.atan2(Math.sin(targetAngle - curY), Math.cos(targetAngle - curY));
+      sk.rig.group.rotation.y = curY + diff * Math.min(1, dt * 6);
+      animateCharacterRig(sk.rig, 0, 0, {
+        shopkeeperWave: nearby,
+        idleTime: this.elapsed,
+        seed: sk.seed,
+      });
+      if (nearby && !sk.greeted) {
+        sk.greeted = true;
+        this.showToast(`${sk.name} (${sk.shopName}): Hey! Press F for service.`, 'cyan');
+      }
+    }
+  }
+
   private seedInitialChat(): void {
     this.pushChatMessage('System', 'system', 'Gold Chest spotted on Isla Cayo Leonida (SE across the ocean)! Reach it before rival hunters.', false);
     this.pushChatMessage('Maya', 'hunter', 'Spotted ancient ruins on Isla Cayo! Moving in toward the courtyard now.', false);
@@ -1008,7 +1142,7 @@ export class ViceEngine {
     if (!this.started) return;
 
     if (code === 'KeyF' || code === 'KeyE') {
-      this.toggleVehicle();
+      this.triggerActionEnterExit();
     } else if (code === 'KeyR') {
       this.cycleRadio();
     } else if (code === 'KeyC') {
@@ -1202,6 +1336,11 @@ export class ViceEngine {
       this.disposeSubtree(h.rig.group);
     }
     this.hunters = [];
+    for (const sk of this.shopkeepers) {
+      this.scene.remove(sk.rig.group);
+      this.disposeSubtree(sk.rig.group);
+    }
+    this.shopkeepers = [];
     for (const pt of this.particles) {
       this.scene.remove(pt.mesh);
       (pt.mesh.material as THREE.Material).dispose();
@@ -1221,6 +1360,9 @@ export class ViceEngine {
     this.bustProgress = 0;
     this.wasted = false;
     this.busted = false;
+    this.sprintBoostTimer = 0;
+    this.bankCooldown = 0;
+    this.villaCooldown = 0;
     this.cancelMission();
     this.discoveredHypercar = false;
     this.discoveredIsland = false;
@@ -1242,6 +1384,7 @@ export class ViceEngine {
     this.applyTimeOfDay(this.timeOfDay);
     this.spawnInitialVehicles();
     this.spawnInitialPeds();
+    this.spawnInitialShopkeepers();
     this.spawnInitialHunters();
 
     this.chatMessages = [];
@@ -1362,9 +1505,15 @@ export class ViceEngine {
   }
 
   public triggerActionEnterExit(): void {
-    if (this.started && !this.paused && !this.wasted && !this.busted) {
-      this.toggleVehicle();
+    if (!this.started || this.paused || this.wasted || this.busted) return;
+    if (!this.activeVehicle) {
+      const sk = this.getNearestShopkeeper();
+      if (sk) {
+        this.interactWithShopkeeper(sk);
+        return;
+      }
     }
+    this.toggleVehicle();
   }
 
   public startMission(id: MissionId): void {
@@ -1717,6 +1866,7 @@ export class ViceEngine {
           this.updatePlayer(dt);
           this.updateVehicles(dt);
           this.updatePeds(dt);
+          this.updateShopkeepers(dt);
           this.updateTreasureAndHunters(dt);
           this.updateWantedAndMissions(dt);
         } else if (!this.started) {
@@ -1828,9 +1978,13 @@ export class ViceEngine {
     fwd += this.virtualMoveY;
     strafe += this.virtualMoveX;
 
+    if (this.sprintBoostTimer > 0) {
+      this.sprintBoostTimer = Math.max(0, this.sprintBoostTimer - dt);
+    }
     const mag = Math.hypot(fwd, strafe);
     const sprinting = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
-    const moveSpeed = sprinting ? 10.5 : 5.8;
+    const boostMult = this.sprintBoostTimer > 0 ? 1.35 : 1.0;
+    const moveSpeed = (sprinting ? 10.5 : 5.8) * boostMult;
 
     const playerRadius = 0.55;
     if (mag > 0.05) {
@@ -3221,6 +3375,32 @@ export class ViceEngine {
       }
     }
 
+    // Elevated 2nd-Floor Lofts, Balconies & Rooftop Sun Decks (only snap if above or stepping off top of stairs)
+    for (const wf of this.world.walkableFloors) {
+      if (x >= wf.minX - 0.3 && x <= wf.maxX + 0.3 && z >= wf.minZ - 0.3 && z <= wf.maxZ + 0.3) {
+        if (currentY >= wf.y - 0.95) {
+          groundY = Math.max(groundY, wf.y);
+        }
+      }
+    }
+
+    // Walkable Multi-Story Staircases (smooth linear elevation along staircase run)
+    for (const st of this.world.staircases) {
+      const dx = x - st.x;
+      const dz = z - st.z;
+      const cos = Math.cos(st.angleY);
+      const sin = Math.sin(st.angleY);
+      const lx = dx * cos - dz * sin;
+      const lz = dx * sin + dz * cos;
+      if (Math.abs(lx) <= st.width * 0.56 && Math.abs(lz) <= st.length * 0.56) {
+        const t = THREE.MathUtils.clamp((lz + st.length * 0.5) / st.length, 0, 1);
+        const stairY = THREE.MathUtils.lerp(st.startY, st.endY, t);
+        if (currentY >= stairY - 1.15 || (t < 0.35 && currentY >= st.startY - 0.65)) {
+          groundY = Math.max(groundY, stairY);
+        }
+      }
+    }
+
     // Bidirectional Stunt & Takeoff Ramps (seated cleanly at ramp.baseY)
     for (const ramp of this.world.ramps) {
       const dx = x - ramp.x;
@@ -3411,9 +3591,9 @@ export class ViceEngine {
       }
     }
 
-    // Buildings & solid structures (airborne planes fly right over rooftops!)
+    // Buildings & solid structures (respects minY/height so 1st & 2nd floor props don't block each other, and planes fly over rooftops!)
     for (const box of this.world.buildings) {
-      if (y >= box.height + 0.25) continue;
+      if (y >= box.height + 0.25 || y + 1.55 <= (box.minY ?? -10)) continue;
       const cx = THREE.MathUtils.clamp(rx, box.minX, box.maxX);
       const cz = THREE.MathUtils.clamp(rz, box.minZ, box.maxZ);
       const dx = rx - cx;
@@ -3679,7 +3859,8 @@ export class ViceEngine {
         this.playerX >= z.minX - 0.5 &&
         this.playerX <= z.maxX + 0.5 &&
         this.playerZ >= z.minZ - 0.5 &&
-        this.playerZ <= z.maxZ + 0.5
+        this.playerZ <= z.maxZ + 0.5 &&
+        this.playerY < z.ceilingY - 0.35
     );
 
     const baseHeading = inCar ? this.activeVehicle!.heading + this.camYawOffset : this.camYawOffset;
@@ -3760,7 +3941,7 @@ export class ViceEngine {
       const invDx = Math.abs(rayDx) > 1e-6 ? 1 / rayDx : 1e9;
       const invDz = Math.abs(rayDz) > 1e-6 ? 1 / rayDz : 1e9;
       for (const box of this.world.buildings) {
-        if (this.camCurrentPos.y > box.height + 0.2) continue;
+        if (this.camCurrentPos.y > box.height + 0.2 || this.camCurrentPos.y < (box.minY ?? -10) - 0.2) continue;
         const tx1 = (box.minX - 0.35 - camOriginX) * invDx;
         const tx2 = (box.maxX + 0.35 - camOriginX) * invDx;
         const tz1 = (box.minZ - 0.35 - camOriginZ) * invDz;
@@ -3851,14 +4032,19 @@ export class ViceEngine {
 
     let nearPrompt: string | null = null;
     if (!this.activeVehicle) {
-      let bestD = 9.2 * 9.2;
-      for (const v of this.vehicles) {
-        if (v.health <= 0) continue;
-        const grabLimit = v.kind === 'airliner' ? 9.2 : v.kind === 'jet' ? 7.6 : v.kind === 'boat' || v.kind === 'plane' ? 6.8 : 4.8;
-        const dSq = (v.x - this.playerX) ** 2 + (v.z - this.playerZ) ** 2;
-        if (dSq < grabLimit * grabLimit && dSq < bestD) {
-          bestD = dSq;
-          nearPrompt = `Press F to ${v.occupiedBy === 'none' ? 'enter' : 'hijack'} ${v.name}`;
+      const sk = this.getNearestShopkeeper();
+      if (sk) {
+        nearPrompt = `Press F · ${sk.name}: ${sk.roleLabel}`;
+      } else {
+        let bestD = 9.2 * 9.2;
+        for (const v of this.vehicles) {
+          if (v.health <= 0) continue;
+          const grabLimit = v.kind === 'airliner' ? 9.2 : v.kind === 'jet' ? 7.6 : v.kind === 'boat' || v.kind === 'plane' ? 6.8 : 4.8;
+          const dSq = (v.x - this.playerX) ** 2 + (v.z - this.playerZ) ** 2;
+          if (dSq < grabLimit * grabLimit && dSq < bestD) {
+            bestD = dSq;
+            nearPrompt = `Press F to ${v.occupiedBy === 'none' ? 'enter' : 'hijack'} ${v.name}`;
+          }
         }
       }
     }

@@ -1,7 +1,18 @@
 import * as THREE from 'three';
+import { InteriorKit } from './interiors';
 import { TreasureChestRig, createTreasureChestMesh, createYachtMesh } from './models';
 import { ProceduralTextures } from './textures';
-import { BuildingCollider, CircleCollider, InteriorZone, IslandZone, RampTrigger, WorldId } from './types';
+import {
+  BuildingCollider,
+  CircleCollider,
+  InteriorZone,
+  IslandZone,
+  RampTrigger,
+  ShopkeeperSpawn,
+  StaircaseZone,
+  WalkableFloorZone,
+  WorldId,
+} from './types';
 
 export interface RoadNode {
   x: number;
@@ -59,6 +70,9 @@ export interface CityWorld {
   knockables: KnockableProp[];
   interiors: InteriorZone[];
   ramps: RampTrigger[];
+  staircases: StaircaseZone[];
+  walkableFloors: WalkableFloorZone[];
+  shopkeepers: ShopkeeperSpawn[];
   roadNodes: RoadNode[];
   skyDome: THREE.Mesh;
   oceanMesh: THREE.Mesh;
@@ -103,11 +117,16 @@ export function buildViceWorld(
   const knockables: KnockableProp[] = [];
   const interiors: InteriorZone[] = [];
   const ramps: RampTrigger[] = [];
+  const staircases: StaircaseZone[] = [];
+  const walkableFloors: WalkableFloorZone[] = [];
+  const shopkeepers: ShopkeeperSpawn[] = [];
   const repairPads: { x: number; z: number; radius: number }[] = [];
   const supplyPads: { x: number; z: number; radius: number }[] = [];
   const islandStashPads: { x: number; z: number; radius: number }[] = [];
   const neonMaterials: THREE.MeshStandardMaterial[] = [];
   const streetLampMaterials: THREE.MeshStandardMaterial[] = [];
+  const interiorKit = new InteriorKit();
+  const interiorCtx = { worldGroup, buildings, staircases, walkableFloors };
 
   // 0. Atmospheric Sky Dome Shader (Fast Mie scattering, 2-octave coastal clouds & stars)
   const skyDomeGeo = new THREE.SphereGeometry(2600, 24, 16);
@@ -626,6 +645,38 @@ export function buildViceWorld(
     });
   };
 
+  const glassWindowMat = new THREE.MeshStandardMaterial({
+    color: 0xfef3c7,
+    emissive: 0xfde68a,
+    emissiveIntensity: 0.65,
+    roughness: 0.2,
+    metalness: 0.1,
+  });
+  const trimFrameMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.5 });
+
+  const addHouseProp = (
+    prop: THREE.Group,
+    px: number,
+    py: number,
+    pz: number,
+    rotY = 0,
+    collider?: { hw: number; hd: number; h: number }
+  ) => {
+    prop.position.set(px, py, pz);
+    prop.rotation.y = rotY;
+    worldGroup.add(prop);
+    if (collider) {
+      buildings.push({
+        minX: px - collider.hw,
+        maxX: px + collider.hw,
+        minZ: pz - collider.hd,
+        maxZ: pz + collider.hd,
+        minY: py,
+        height: py + collider.h,
+      });
+    }
+  };
+
   const addEnterableBuilding = (opts: {
     name: string;
     cx: number;
@@ -642,6 +693,9 @@ export function buildViceWorld(
     floorColor: number;
     stealth?: boolean;
     baseY?: number;
+    openRoof?: boolean;
+    windows?: boolean;
+    porch?: boolean;
   }) => {
     const {
       name,
@@ -659,6 +713,9 @@ export function buildViceWorld(
       floorColor,
       stealth,
       baseY = 0,
+      openRoof = false,
+      windows = false,
+      porch = false,
     } = opts;
     const wallT = 0.85;
     const doorH = Math.min(3.9, ceilY - 0.55);
@@ -685,18 +742,25 @@ export function buildViceWorld(
     floor.receiveShadow = true;
     worldGroup.add(floor);
 
-    // Interior ceiling & upper building volume above doorway
-    const upperH = Math.max(1.5, bh - ceilY);
-    const upper = new THREE.Mesh(new THREE.BoxGeometry(bw, upperH, bd), extMat);
-    upper.position.set(cx, baseY + ceilY + upperH / 2, cz);
-    upper.castShadow = true;
-    upper.receiveShadow = true;
-    worldGroup.add(upper);
+    if (!openRoof) {
+      // Interior ceiling & upper building volume above doorway
+      const upperH = Math.max(1.5, bh - ceilY);
+      const upper = new THREE.Mesh(new THREE.BoxGeometry(bw, upperH, bd), extMat);
+      upper.position.set(cx, baseY + ceilY + upperH / 2, cz);
+      upper.castShadow = true;
+      upper.receiveShadow = true;
+      worldGroup.add(upper);
 
-    // Subtle rooftop neon rim (omitted on stealth bunkers so they blend in)
-    if (!stealth) {
-      addNeonStrip(cx, baseY + bh + 0.18, cz, bw + 0.24, 0.32, bd + 0.24, neonColor);
+      // Subtle rooftop neon rim (omitted on stealth bunkers so they blend in)
+      if (!stealth) {
+        addNeonStrip(cx, baseY + bh + 0.18, cz, bw + 0.24, 0.32, bd + 0.24, neonColor);
+      }
+    } else if (!stealth) {
+      // Crisp roofline neon trim around open-roof terrace buildings
+      addNeonStrip(cx, baseY + ceilY + 0.08, cz, bw + 0.2, 0.18, bd + 0.2, neonColor);
     }
+
+    const wallColliderTop = openRoof ? baseY + ceilY - 0.35 : baseY + bh;
 
     const addWallSeg = (wx: number, wz: number, ww: number, wd: number) => {
       const m = new THREE.Mesh(new THREE.BoxGeometry(ww, ceilY, wd), extMat);
@@ -706,7 +770,10 @@ export function buildViceWorld(
       worldGroup.add(m);
 
       // Inner accent liner so inside walls look finished
-      const inner = new THREE.Mesh(new THREE.BoxGeometry(Math.max(0.05, ww - 0.16), ceilY - 0.2, Math.max(0.05, wd - 0.16)), intWallMat);
+      const inner = new THREE.Mesh(
+        new THREE.BoxGeometry(Math.max(0.05, ww - 0.16), ceilY - 0.2, Math.max(0.05, wd - 0.16)),
+        intWallMat
+      );
       inner.position.set(wx, baseY + ceilY / 2 + 0.14, wz);
       worldGroup.add(inner);
 
@@ -715,7 +782,7 @@ export function buildViceWorld(
         maxX: wx + ww / 2,
         minZ: wz - wd / 2,
         maxZ: wz + wd / 2,
-        height: baseY + bh,
+        height: wallColliderTop,
       });
     };
 
@@ -788,8 +855,75 @@ export function buildViceWorld(
       }
     }
 
+    // Glowing architectural glass windows along exterior walls for residential / cafe detail
+    if (windows) {
+      const winY = baseY + 2.25;
+      const addWin = (wx: number, wz: number, alongX: boolean) => {
+        const frame = new THREE.Mesh(
+          new THREE.BoxGeometry(alongX ? 2.8 : 0.98, 1.75, alongX ? 0.98 : 2.8),
+          trimFrameMat
+        );
+        frame.position.set(wx, winY, wz);
+        const pane = new THREE.Mesh(
+          new THREE.BoxGeometry(alongX ? 2.5 : 1.02, 1.48, alongX ? 1.02 : 2.5),
+          glassWindowMat
+        );
+        pane.position.set(wx, winY, wz);
+        worldGroup.add(frame, pane);
+      };
+      if (doorSide === 'east' || doorSide === 'west') {
+        addWin(cx - bw * 0.25, cz - bd / 2 + wallT / 2, true);
+        addWin(cx + bw * 0.25, cz - bd / 2 + wallT / 2, true);
+        addWin(cx - bw * 0.25, cz + bd / 2 - wallT / 2, true);
+        addWin(cx + bw * 0.25, cz + bd / 2 - wallT / 2, true);
+        const doorWallX = doorSide === 'east' ? cx + bw / 2 - wallT / 2 : cx - bw / 2 + wallT / 2;
+        addWin(doorWallX, cz - bd * 0.34, false);
+        addWin(doorWallX, cz + bd * 0.34, false);
+      } else {
+        addWin(cx - bw / 2 + wallT / 2, cz - bd * 0.24, false);
+        addWin(cx - bw / 2 + wallT / 2, cz + bd * 0.24, false);
+        addWin(cx + bw / 2 - wallT / 2, cz - bd * 0.24, false);
+        addWin(cx + bw / 2 - wallT / 2, cz + bd * 0.24, false);
+      }
+    }
+
+    // Front Porch Overhang Canopy + Pillars + Warm Sconces
+    if (porch) {
+      const canopyMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.45 });
+      const colMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.5 });
+      if (doorSide === 'east' || doorSide === 'west') {
+        const dir = doorSide === 'east' ? 1 : -1;
+        const px = cx + dir * (bw / 2 + 1.2);
+        const canopy = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.22, doorWidth + 2.4), canopyMat);
+        canopy.position.set(px, baseY + doorH + 0.15, cz);
+        canopy.castShadow = true;
+        worldGroup.add(canopy);
+        for (const pzOff of [-(doorWidth / 2 + 0.8), doorWidth / 2 + 0.8]) {
+          const col = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.16, doorH, 10), colMat);
+          col.position.set(px + dir * 0.9, baseY + doorH / 2 + 0.14, cz + pzOff);
+          col.castShadow = true;
+          worldGroup.add(col);
+          obstacles.push({ x: px + dir * 0.9, z: cz + pzOff, radius: 0.22, height: doorH + 0.3 });
+        }
+      } else {
+        const dir = doorSide === 'south' ? 1 : -1;
+        const pz = cz + dir * (bd / 2 + 1.2);
+        const canopy = new THREE.Mesh(new THREE.BoxGeometry(doorWidth + 2.4, 0.22, 2.6), canopyMat);
+        canopy.position.set(cx, baseY + doorH + 0.15, pz);
+        canopy.castShadow = true;
+        worldGroup.add(canopy);
+        for (const pxOff of [-(doorWidth / 2 + 0.8), doorWidth / 2 + 0.8]) {
+          const col = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.16, doorH, 10), colMat);
+          col.position.set(cx + pxOff, baseY + doorH / 2 + 0.14, pz + dir * 0.9);
+          col.castShadow = true;
+          worldGroup.add(col);
+          obstacles.push({ x: cx + pxOff, z: pz + dir * 0.9, radius: 0.22, height: doorH + 0.3 });
+        }
+      }
+    }
+
     // Interior PointLight
-    const intLight = new THREE.PointLight(neonColor, stealth ? 6.5 : style === 'vault' ? 20 : 18, stealth ? 15 : 22, 1.5);
+    const intLight = new THREE.PointLight(neonColor, stealth ? 6.5 : style === 'vault' ? 20 : 18, stealth ? 15 : 26, 1.4);
     intLight.position.set(cx, baseY + ceilY - 0.7, cz);
     worldGroup.add(intLight);
 
@@ -841,7 +975,7 @@ export function buildViceWorld(
       const isOceanDrive = xi === 5;
       if (isOceanDrive) {
         if (zi === 5) {
-          // Enterable #1: Club Malibu Vice Nightclub right near Ocean Drive spawn!
+          // Enterable #1: Club Malibu Vice Nightclub with 2nd-Floor VIP Mezzanine Staircase & Bartender Marco!
           addEnterableBuilding({
             name: 'Club Malibu Vice',
             cx,
@@ -849,15 +983,16 @@ export function buildViceWorld(
             bw: swW * 0.68,
             bd: 18,
             bh: 15,
-            ceilY: 4.5,
+            ceilY: 6.8,
             doorSide: 'east',
             doorWidth: 4.4,
             style: 'artdeco',
             neonColor: 0xe11d48,
             interiorColor: 0x1e1328,
             floorColor: 0x171123,
+            windows: true,
           });
-          // Interior Dancefloor, Neon Bar Counter & DJ Booth
+          // Neon Bar Counter, Backlit Shelves, DJ Booth & Dancefloor
           const barCounter = new THREE.Mesh(
             new THREE.BoxGeometry(1.6, 1.15, 9.5),
             new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.35, metalness: 0.4 })
@@ -870,6 +1005,7 @@ export function buildViceWorld(
             maxX: cx - 7.0,
             minZ: cz - 18.8,
             maxZ: cz - 9.2,
+            minY: 0,
             height: 1.4,
           });
           const danceMat = new THREE.MeshStandardMaterial({
@@ -880,12 +1016,72 @@ export function buildViceWorld(
           });
           const danceFloor = new THREE.Mesh(new THREE.PlaneGeometry(7.2, 7.2), danceMat);
           danceFloor.rotation.x = -Math.PI / 2;
-          danceFloor.position.set(cx + 0.5, 0.21, cz - 14);
+          danceFloor.position.set(cx + 0.8, 0.21, cz - 13.5);
           worldGroup.add(danceFloor);
+
+          // DJ Booth & Lounge Booths on 1st Floor
+          addHouseProp(interiorKit.createDJBooth(), cx + 2.4, 0.2, cz - 20.8, 0, { hw: 1.4, hd: 0.5, h: 1.1 });
+          addHouseProp(interiorKit.createSofa(0x881337, 0x06b6d4), cx + 0.5, 0.2, cz - 7.4, Math.PI, { hw: 1.15, hd: 0.5, h: 0.9 });
+          addHouseProp(interiorKit.createCoffeeTable(), cx + 0.5, 0.2, cz - 9.0, 0, { hw: 0.65, hd: 0.4, h: 0.5 });
+          addHouseProp(interiorKit.createPottedPlant(), cx + 9.2, 0.2, cz - 20.6, 0, { hw: 0.3, hd: 0.3, h: 1.0 });
+
+          // 2nd-Floor VIP Mezzanine Balcony + Indoor Staircase overlooking the dancefloor
+          interiorKit.addStaircase(interiorCtx, {
+            x: cx + 7.2,
+            z: cz - 18.0,
+            width: 2.1,
+            length: 5.2,
+            startY: 0.2,
+            endY: 3.35,
+            angleY: Math.PI,
+            stepCount: 11,
+            materialKind: 'steel',
+            railColor: 0x06b6d4,
+          });
+          interiorKit.addWalkableDeck(interiorCtx, {
+            minX: cx - 10.6,
+            maxX: cx + 8.6,
+            minZ: cz - 22.0,
+            maxZ: cz - 19.6,
+            y: 3.35,
+            deckColor: 0x1f1630,
+            railSides: ['south'],
+            openGap: { side: 'south', min: cx + 5.9, max: cx + 8.6 },
+            glassRails: true,
+            neonAccent: 0xe11d48,
+          });
+          interiorKit.addWalkableDeck(interiorCtx, {
+            minX: cx - 10.6,
+            maxX: cx - 4.8,
+            minZ: cz - 19.6,
+            maxZ: cz - 6.6,
+            y: 3.35,
+            deckColor: 0x1f1630,
+            railSides: ['east'],
+            glassRails: true,
+            neonAccent: 0x06b6d4,
+          });
+          // VIP Upstairs Booths
+          addHouseProp(interiorKit.createSofa(0x312e81, 0xf43f5e), cx - 7.8, 3.35, cz - 14.0, Math.PI / 2, { hw: 0.5, hd: 1.15, h: 0.9 });
+          addHouseProp(interiorKit.createFloorLamp(), cx - 7.8, 3.35, cz - 10.5, 0);
+
+          shopkeepers.push({
+            id: 'marco_club',
+            name: 'Marco',
+            shopName: 'Club Malibu Vice',
+            roleLabel: 'Tropical Mocktail ($35 · +35 HP / +25 Armor)',
+            x: cx - 9.4,
+            y: 0.2,
+            z: cz - 14,
+            heading: Math.PI / 2,
+            shirtColor: 0x1e293b,
+            apronColor: 0xe11d48,
+            serviceType: 'club',
+          });
 
           addBuilding(cx, cz + 14, swW * 0.68, 18, 18, 'artdeco', neonPalette[(bIdx + 2) % neonPalette.length]);
         } else if (zi === 4) {
-          // Enterable #2: Vice Mart & Medbay (Health & Armor Restock inside)
+          // Enterable #2: Vice Mart & Medbay (Detailed Shelves, Rooftop Lounge Stairs & Shopkeeper Rosa)
           addBuilding(cx, cz - 14, swW * 0.68, 18, 15, 'artdeco', neonPalette[bIdx % neonPalette.length]);
           addEnterableBuilding({
             name: 'Vice Mart & Medbay',
@@ -893,14 +1089,17 @@ export function buildViceWorld(
             cz: cz + 14,
             bw: swW * 0.68,
             bd: 18,
-            bh: 14,
-            ceilY: 4.3,
+            bh: 5.2,
+            ceilY: 4.5,
             doorSide: 'east',
             doorWidth: 4.2,
             style: 'artdeco',
             neonColor: 0x10b981,
             interiorColor: 0x1f2937,
             floorColor: 0x334155,
+            openRoof: true,
+            windows: true,
+            porch: true,
           });
           const desk = new THREE.Mesh(
             new THREE.BoxGeometry(1.5, 1.1, 7.2),
@@ -913,8 +1112,43 @@ export function buildViceWorld(
             maxX: cx - 7.4,
             minZ: cz + 10.4,
             maxZ: cz + 17.6,
+            minY: 0,
             height: 1.3,
           });
+          addHouseProp(interiorKit.createRetailShelf(0x10b981), cx - 1.5, 0.2, cz + 8.6, 0, { hw: 1.3, hd: 0.35, h: 1.9 });
+          addHouseProp(interiorKit.createRetailShelf(0x38bdf8), cx - 1.5, 0.2, cz + 19.4, Math.PI, { hw: 1.3, hd: 0.35, h: 1.9 });
+          addHouseProp(interiorKit.createPottedPlant(), cx + 8.6, 0.2, cz + 8.4, 0, { hw: 0.3, hd: 0.3, h: 1.0 });
+          addHouseProp(interiorKit.createWallArt(0x10b981), cx - 11.4, 2.3, cz + 14, Math.PI / 2);
+
+          // Exterior side staircase up to Medbay Rooftop Sun Deck
+          interiorKit.addWalkableDeck(interiorCtx, {
+            minX: cx - 12.2,
+            maxX: cx + 12.2,
+            minZ: cz + 5.0,
+            maxZ: cz + 23.0,
+            y: 4.65,
+            deckColor: 0x475569,
+            railSides: ['north', 'south', 'east', 'west'],
+            openGap: { side: 'south', min: cx + 2.2, max: cx + 5.2 },
+            glassRails: true,
+            neonAccent: 0x10b981,
+          });
+          interiorKit.addStaircase(interiorCtx, {
+            x: cx,
+            z: cz + 24.4,
+            width: 2.2,
+            length: 7.4,
+            startY: 0.16,
+            endY: 4.65,
+            angleY: Math.PI / 2,
+            stepCount: 14,
+            materialKind: 'steel',
+            railColor: 0x10b981,
+          });
+          addHouseProp(interiorKit.createPatioUmbrellaTable(0x10b981), cx - 5.5, 4.65, cz + 11.5, 0, { hw: 0.7, hd: 0.7, h: 2.4 });
+          addHouseProp(interiorKit.createPatioUmbrellaTable(0x06b6d4), cx + 4.5, 4.65, cz + 11.5, 0, { hw: 0.7, hd: 0.7, h: 2.4 });
+          addHouseProp(interiorKit.createPottedPlant(), cx - 9.5, 4.65, cz + 19.5, 0);
+
           const padRing = new THREE.Mesh(
             new THREE.CylinderGeometry(1.4, 1.4, 0.08, 20),
             new THREE.MeshStandardMaterial({ color: 0x10b981, emissive: 0x10b981, emissiveIntensity: 1.6 })
@@ -922,6 +1156,219 @@ export function buildViceWorld(
           padRing.position.set(cx - 4.0, 0.22, cz + 14);
           worldGroup.add(padRing);
           supplyPads.push({ x: cx - 4.0, z: cz + 14, radius: 1.9 });
+
+          shopkeepers.push({
+            id: 'rosa_medbay',
+            name: 'Rosa',
+            shopName: 'Vice Mart & Medbay',
+            roleLabel: 'Full Health & Armor ($50)',
+            x: cx - 9.8,
+            y: 0.2,
+            z: cz + 14,
+            heading: Math.PI / 2,
+            shirtColor: 0xf8fafc,
+            apronColor: 0x10b981,
+            serviceType: 'medbay',
+          });
+        } else if (zi === 3) {
+          // Enterable House #1: Two-Story Oceanview Palm House with Interior Staircase & 2nd-Floor Loft Bedroom!
+          addEnterableBuilding({
+            name: 'Oceanview Palm House',
+            cx,
+            cz: cz - 14,
+            bw: swW * 0.68,
+            bd: 20,
+            bh: 7.4,
+            ceilY: 7.2,
+            doorSide: 'east',
+            doorWidth: 4.0,
+            style: 'artdeco',
+            neonColor: 0xf59e0b,
+            interiorColor: 0x3f2e26,
+            floorColor: 0x78553a,
+            windows: true,
+            porch: true,
+          });
+          const hx = cx;
+          const hz = cz - 14;
+          // Ground floor Living Room (South) + Kitchen & Dining (North)
+          addHouseProp(interiorKit.createAreaRug(6.4, 5.2, 0xe2e8f0, 0xf43f5e), hx + 1.5, 0.21, hz + 4.4, 0);
+          addHouseProp(interiorKit.createSofa(0x334155, 0xf59e0b), hx + 0.5, 0.2, hz + 6.4, Math.PI, { hw: 1.15, hd: 0.45, h: 0.9 });
+          addHouseProp(interiorKit.createArmchair(0x0f766e), hx - 2.4, 0.2, hz + 4.2, Math.PI / 2, { hw: 0.45, hd: 0.45, h: 0.9 });
+          addHouseProp(interiorKit.createCoffeeTable(), hx + 0.5, 0.2, hz + 4.4, 0, { hw: 0.65, hd: 0.4, h: 0.5 });
+          addHouseProp(interiorKit.createMediaConsoleAndTV(), hx + 0.5, 0.2, hz + 1.5, 0, { hw: 1.2, hd: 0.35, h: 1.5 });
+          addHouseProp(interiorKit.createFloorLamp(), hx + 3.2, 0.2, hz + 6.8, 0);
+          addHouseProp(interiorKit.createKitchenCounter({ length: 4.0, hasEspresso: true }), hx - 4.8, 0.2, hz - 4.8, 0, { hw: 2.0, hd: 0.55, h: 1.0 });
+          addHouseProp(interiorKit.createDiningSet(0xf8fafc), hx + 3.2, 0.2, hz - 5.2, 0, { hw: 1.1, hd: 0.9, h: 0.9 });
+          addHouseProp(interiorKit.createBookshelf(), hx - 10.2, 0.2, hz + 4.5, Math.PI / 2, { hw: 0.3, hd: 0.75, h: 2.0 });
+          addHouseProp(interiorKit.createPottedPlant(), hx + 9.4, 0.2, hz - 7.8, 0, { hw: 0.3, hd: 0.3, h: 1.1 });
+          addHouseProp(interiorKit.createWallArt(0xf59e0b), hx - 11.4, 2.3, hz, Math.PI / 2);
+
+          // Interior Wooden Staircase rising along West Wall to 2nd-Floor Loft Bedroom
+          interiorKit.addStaircase(interiorCtx, {
+            x: hx - 9.4,
+            z: hz - 1.2,
+            width: 2.2,
+            length: 6.4,
+            startY: 0.2,
+            endY: 3.65,
+            angleY: Math.PI,
+            stepCount: 12,
+            materialKind: 'wood',
+          });
+          // 2nd-Floor L-Shaped Loft Slab & Bedroom overlooking Living Room
+          interiorKit.addWalkableDeck(interiorCtx, {
+            minX: hx - 11.4,
+            maxX: hx + 11.4,
+            minZ: hz - 9.2,
+            maxZ: hz - 4.6,
+            y: 3.65,
+            deckColor: 0x78553a,
+            railSides: ['south'],
+            openGap: { side: 'south', min: hx - 10.8, max: hx - 8.0 },
+            glassRails: true,
+          });
+          interiorKit.addWalkableDeck(interiorCtx, {
+            minX: hx - 6.8,
+            maxX: hx + 11.4,
+            minZ: hz - 4.6,
+            maxZ: hz + 2.8,
+            y: 3.65,
+            deckColor: 0x78553a,
+            railSides: ['west', 'south'],
+            glassRails: true,
+          });
+          addHouseProp(interiorKit.createBedAndNightstand(0x0284c7), hx + 5.6, 3.65, hz - 5.2, 0, { hw: 1.15, hd: 1.2, h: 1.0 });
+          addHouseProp(interiorKit.createAreaRug(4.5, 4.0, 0xf1f5f9, 0x0284c7), hx + 5.6, 3.66, hz - 4.2, 0);
+          addHouseProp(interiorKit.createBookshelf(), hx - 2.0, 3.65, hz - 8.4, 0, { hw: 0.75, hd: 0.3, h: 2.0 });
+          addHouseProp(interiorKit.createPottedPlant(), hx + 9.6, 3.65, hz + 1.2, 0, { hw: 0.3, hd: 0.3, h: 1.0 });
+
+          addBuilding(cx, cz + 14, swW * 0.68, 18, 14, 'artdeco', neonPalette[(bIdx + 1) % neonPalette.length]);
+        } else if (zi === 6) {
+          // Enterable House #2: Wynwood Courtyard House (North half) + Shop #4: Sunbeam Surf & Espresso (South half)!
+          const houseZ = cz - 14;
+          addEnterableBuilding({
+            name: 'Wynwood Courtyard House',
+            cx,
+            cz: houseZ,
+            bw: swW * 0.68,
+            bd: 18,
+            bh: 5.0,
+            ceilY: 4.4,
+            doorSide: 'east',
+            doorWidth: 4.0,
+            style: 'artdeco',
+            neonColor: 0xec4899,
+            interiorColor: 0x2e1f2d,
+            floorColor: 0x6b4c35,
+            openRoof: true,
+            windows: true,
+            porch: true,
+          });
+          addHouseProp(interiorKit.createAreaRug(5.8, 4.8, 0xfef3c7, 0xec4899), cx - 1.5, 0.21, houseZ + 2.5, 0);
+          addHouseProp(interiorKit.createSofa(0x475569, 0xec4899), cx - 1.5, 0.2, houseZ + 4.4, Math.PI, { hw: 1.15, hd: 0.45, h: 0.9 });
+          addHouseProp(interiorKit.createCoffeeTable(), cx - 1.5, 0.2, houseZ + 2.5, 0, { hw: 0.65, hd: 0.4, h: 0.5 });
+          addHouseProp(interiorKit.createMediaConsoleAndTV(), cx - 1.5, 0.2, houseZ - 0.5, 0, { hw: 1.2, hd: 0.35, h: 1.5 });
+          addHouseProp(interiorKit.createBedAndNightstand(0xec4899), cx - 7.8, 0.2, houseZ - 4.2, Math.PI / 2, { hw: 1.2, hd: 1.1, h: 1.0 });
+          addHouseProp(interiorKit.createDiningSet(0xf1f5f9), cx + 4.0, 0.2, houseZ - 4.4, 0, { hw: 1.1, hd: 0.9, h: 0.9 });
+          addHouseProp(interiorKit.createFloorLamp(), cx + 1.2, 0.2, houseZ + 4.6, 0);
+          addHouseProp(interiorKit.createPottedPlant(), cx + 9.2, 0.2, houseZ - 6.6, 0, { hw: 0.3, hd: 0.3, h: 1.0 });
+
+          // Exterior Garden Staircase up to Rooftop Lounge Deck
+          interiorKit.addWalkableDeck(interiorCtx, {
+            minX: cx - 12.2,
+            maxX: cx + 12.2,
+            minZ: houseZ - 9.0,
+            maxZ: houseZ + 9.0,
+            y: 4.55,
+            deckColor: 0x64748b,
+            railSides: ['north', 'south', 'east', 'west'],
+            openGap: { side: 'north', min: cx + 2.4, max: cx + 5.2 },
+            glassRails: true,
+            neonAccent: 0xec4899,
+          });
+          interiorKit.addStaircase(interiorCtx, {
+            x: cx,
+            z: houseZ - 10.4,
+            width: 2.2,
+            length: 7.4,
+            startY: 0.16,
+            endY: 4.55,
+            angleY: Math.PI / 2,
+            stepCount: 14,
+            materialKind: 'wood',
+            railColor: 0xec4899,
+          });
+          addHouseProp(interiorKit.createPatioUmbrellaTable(0xf43f5e), cx - 4.5, 4.55, houseZ, 0, { hw: 0.7, hd: 0.7, h: 2.4 });
+          addHouseProp(interiorKit.createSofa(0x334155, 0x06b6d4), cx + 4.5, 4.55, houseZ + 2.0, -Math.PI / 2, { hw: 0.5, hd: 1.15, h: 0.9 });
+
+          // Enterable Shop #4: Sunbeam Surf & Espresso (Oceanfront Cafe + Rooftop Deck + Shopkeeper Kai!)
+          const cafeZ = cz + 14;
+          addEnterableBuilding({
+            name: 'Sunbeam Surf & Espresso',
+            cx,
+            cz: cafeZ,
+            bw: swW * 0.68,
+            bd: 18,
+            bh: 5.0,
+            ceilY: 4.4,
+            doorSide: 'east',
+            doorWidth: 4.4,
+            style: 'artdeco',
+            neonColor: 0x06b6d4,
+            interiorColor: 0x164e63,
+            floorColor: 0xcbd5e1,
+            openRoof: true,
+            windows: true,
+            porch: true,
+          });
+          addHouseProp(interiorKit.createKitchenCounter({ length: 5.2, hasEspresso: true, accentColor: 0x0f766e }), cx - 7.8, 0.2, cafeZ, Math.PI / 2, { hw: 0.6, hd: 2.6, h: 1.2 });
+          addHouseProp(interiorKit.createSurfboardRack(), cx - 1.2, 0.2, cafeZ - 6.6, 0, { hw: 1.0, hd: 0.35, h: 1.6 });
+          addHouseProp(interiorKit.createDiningSet(0x06b6d4), cx + 2.0, 0.2, cafeZ + 4.2, 0, { hw: 1.1, hd: 0.9, h: 0.9 });
+          addHouseProp(interiorKit.createPottedPlant(), cx + 8.8, 0.2, cafeZ - 6.6, 0, { hw: 0.3, hd: 0.3, h: 1.0 });
+
+          // Rooftop Cafe Terrace & Side Staircase
+          interiorKit.addWalkableDeck(interiorCtx, {
+            minX: cx - 12.2,
+            maxX: cx + 12.2,
+            minZ: cafeZ - 9.0,
+            maxZ: cafeZ + 9.0,
+            y: 4.55,
+            deckColor: 0x94a3b8,
+            railSides: ['north', 'south', 'east', 'west'],
+            openGap: { side: 'south', min: cx + 2.4, max: cx + 5.2 },
+            glassRails: true,
+            neonAccent: 0x06b6d4,
+          });
+          interiorKit.addStaircase(interiorCtx, {
+            x: cx,
+            z: cafeZ + 10.4,
+            width: 2.2,
+            length: 7.4,
+            startY: 0.16,
+            endY: 4.55,
+            angleY: Math.PI / 2,
+            stepCount: 14,
+            materialKind: 'wood',
+            railColor: 0x06b6d4,
+          });
+          addHouseProp(interiorKit.createPatioUmbrellaTable(0x06b6d4), cx - 5.2, 4.55, cafeZ - 2.2, 0, { hw: 0.7, hd: 0.7, h: 2.4 });
+          addHouseProp(interiorKit.createPatioUmbrellaTable(0xf59e0b), cx + 4.8, 4.55, cafeZ - 2.2, 0, { hw: 0.7, hd: 0.7, h: 2.4 });
+          addHouseProp(interiorKit.createPottedPlant(), cx - 9.6, 4.55, cafeZ + 5.2, 0);
+
+          shopkeepers.push({
+            id: 'kai_cafe',
+            name: 'Kai',
+            shopName: 'Sunbeam Surf & Espresso',
+            roleLabel: 'Cuban Espresso ($25 · Sprint Boost & +25 HP)',
+            x: cx - 9.4,
+            y: 0.2,
+            z: cafeZ,
+            heading: Math.PI / 2,
+            shirtColor: 0x06b6d4,
+            apronColor: 0x0f172a,
+            serviceType: 'cafe',
+          });
         } else {
           addBuilding(cx, cz - 14, swW * 0.68, 18, 14 + (bIdx % 3) * 4, 'artdeco', neonPalette[bIdx % neonPalette.length]);
           addBuilding(cx, cz + 14, swW * 0.68, 18, 16 + ((bIdx + 1) % 3) * 5, 'artdeco', neonPalette[(bIdx + 2) % neonPalette.length]);
@@ -943,8 +1390,66 @@ export function buildViceWorld(
           maxZ: cz + 2.8,
           height: 1.2,
         });
+      } else if (xi === 4 && zi === 3) {
+        // Enterable House #3: Midtown Palm Residence with Living Room, Kitchen & Side Rooftop Terrace Stairs
+        const midZ = cz - 14;
+        addEnterableBuilding({
+          name: 'Midtown Palm Residence',
+          cx,
+          cz: midZ,
+          bw: 24,
+          bd: 20,
+          bh: 5.1,
+          ceilY: 4.5,
+          doorSide: 'south',
+          doorWidth: 4.2,
+          style: 'artdeco',
+          neonColor: 0x38bdf8,
+          interiorColor: 0x1e293b,
+          floorColor: 0x7c5a3c,
+          openRoof: true,
+          windows: true,
+          porch: true,
+        });
+        addHouseProp(interiorKit.createAreaRug(6.0, 4.8, 0xe2e8f0, 0x0284c7), cx - 4.2, 0.21, midZ + 2.0, 0);
+        addHouseProp(interiorKit.createSofa(0x1e3a5f, 0x38bdf8), cx - 4.2, 0.2, midZ + 3.8, Math.PI, { hw: 1.15, hd: 0.45, h: 0.9 });
+        addHouseProp(interiorKit.createCoffeeTable(), cx - 4.2, 0.2, midZ + 1.8, 0, { hw: 0.65, hd: 0.4, h: 0.5 });
+        addHouseProp(interiorKit.createMediaConsoleAndTV(), cx - 4.2, 0.2, midZ - 1.2, 0, { hw: 1.2, hd: 0.35, h: 1.5 });
+        addHouseProp(interiorKit.createKitchenCounter({ length: 3.8, hasEspresso: true }), cx + 5.8, 0.2, midZ - 6.8, 0, { hw: 1.9, hd: 0.55, h: 1.0 });
+        addHouseProp(interiorKit.createDiningSet(0xf8fafc), cx + 5.5, 0.2, midZ - 1.0, 0, { hw: 1.1, hd: 0.9, h: 0.9 });
+        addHouseProp(interiorKit.createBedAndNightstand(0x10b981), cx - 6.4, 0.2, midZ - 6.2, 0, { hw: 1.15, hd: 1.2, h: 1.0 });
+        addHouseProp(interiorKit.createPottedPlant(), cx + 9.2, 0.2, midZ + 6.4, 0, { hw: 0.3, hd: 0.3, h: 1.0 });
+
+        interiorKit.addWalkableDeck(interiorCtx, {
+          minX: cx - 12.0,
+          maxX: cx + 12.0,
+          minZ: midZ - 10.0,
+          maxZ: midZ + 10.0,
+          y: 4.65,
+          deckColor: 0x64748b,
+          railSides: ['north', 'south', 'east', 'west'],
+          openGap: { side: 'east', min: midZ + 2.2, max: midZ + 5.0 },
+          glassRails: true,
+          neonAccent: 0x38bdf8,
+        });
+        interiorKit.addStaircase(interiorCtx, {
+          x: cx + 13.4,
+          z: midZ,
+          width: 2.2,
+          length: 7.4,
+          startY: 0.16,
+          endY: 4.65,
+          angleY: 0,
+          stepCount: 14,
+          materialKind: 'wood',
+          railColor: 0x38bdf8,
+        });
+        addHouseProp(interiorKit.createPatioUmbrellaTable(0x38bdf8), cx - 3.5, 4.65, midZ - 2.0, 0, { hw: 0.7, hd: 0.7, h: 2.4 });
+        addHouseProp(interiorKit.createArmchair(0xf59e0b), cx + 4.5, 4.65, midZ - 4.0, -Math.PI / 4, { hw: 0.45, hd: 0.45, h: 0.9 });
+
+        addBuilding(cx - 14, cz + 15, 18, 16, 13, 'artdeco', neonPalette[(bIdx + 2) % neonPalette.length]);
       } else if (xi === 4 && zi === 5) {
-        // Low-rise coastal Art Deco Apex Bank Atrium + Drive-Through Vice Customs Repair Bay (keeps horizon open behind Ocean Drive)
+        // Low-rise coastal Art Deco Apex Bank Atrium + Teller Elena + Drive-Through Vice Customs Repair Bay
         addEnterableBuilding({
           name: 'Apex Bank Atrium',
           cx: cx + 14,
@@ -959,6 +1464,7 @@ export function buildViceWorld(
           neonColor: 0xf59e0b,
           interiorColor: 0x1e293b,
           floorColor: 0x475569,
+          windows: true,
         });
         const vaultDoor = new THREE.Mesh(
           new THREE.CylinderGeometry(1.75, 1.75, 0.45, 20),
@@ -978,7 +1484,26 @@ export function buildViceWorld(
           maxX: cx + 12.2,
           minZ: cz + 8.9,
           maxZ: cz + 15.1,
+          minY: 0,
           height: 1.3,
+        });
+        addHouseProp(interiorKit.createSofa(0x1e293b, 0xfbbf24), cx + 15.5, 0.2, cz + 18.8, Math.PI, { hw: 1.15, hd: 0.45, h: 0.9 });
+        addHouseProp(interiorKit.createCoffeeTable(), cx + 15.5, 0.2, cz + 16.9, 0, { hw: 0.65, hd: 0.4, h: 0.5 });
+        addHouseProp(interiorKit.createPottedPlant(), cx + 21.8, 0.2, cz + 5.2, 0, { hw: 0.3, hd: 0.3, h: 1.0 });
+        addHouseProp(interiorKit.createWallArt(0xfbbf24), cx + 14.0, 2.3, cz + 2.8, 0);
+
+        shopkeepers.push({
+          id: 'elena_bank',
+          name: 'Elena',
+          shopName: 'Apex Bank Atrium',
+          roleLabel: 'Claim Vault Dividend (+$350)',
+          x: cx + 9.9,
+          y: 0.2,
+          z: cz + 12,
+          heading: Math.PI / 2,
+          shirtColor: 0xf8fafc,
+          apronColor: 0xb45309,
+          serviceType: 'bank',
         });
 
         const repX = cx - 14;
@@ -1277,30 +1802,81 @@ export function buildViceWorld(
   // Island Airstrip (East-West paved runway on north side of island)
   buildAirstrip(690, -148, 88, 16, 0.94, true);
 
-  // Enterable #5: Key Leonida Smugglers' Beach Villa + $1,500 Island Stash Pad
+  // Enterable #5: Key Leonida Smugglers' Beach Villa + Furnishings + Rooftop Sun Deck Stairs + Trader Sol
   addEnterableBuilding({
     name: "Key Leonida Villa",
     cx: 682,
     cz: -92,
     bw: 16,
     bd: 14,
-    bh: 7.5,
+    bh: 5.2,
     ceilY: 4.5,
     doorSide: 'west',
     doorWidth: 4.8,
     style: 'artdeco',
     neonColor: 0x06b6d4,
     interiorColor: 0x1e293b,
-    floorColor: 0x475569,
+    floorColor: 0x6b4c35,
     baseY: 0.85,
+    openRoof: true,
+    windows: true,
+    porch: true,
   });
+  addHouseProp(interiorKit.createAreaRug(4.6, 3.8, 0xf1f5f9, 0x06b6d4), 681, 1.06, -88.6, 0);
+  addHouseProp(interiorKit.createSofa(0x0f766e, 0xfbbf24), 681, 1.05, -86.9, Math.PI, { hw: 1.15, hd: 0.45, h: 0.9 });
+  addHouseProp(interiorKit.createCoffeeTable(), 681, 1.05, -88.8, 0, { hw: 0.65, hd: 0.4, h: 0.5 });
+  addHouseProp(interiorKit.createBedAndNightstand(0xf59e0b), 686.8, 1.05, -95.2, 0, { hw: 1.15, hd: 1.2, h: 1.0 });
+  addHouseProp(interiorKit.createKitchenCounter({ length: 3.0, hasEspresso: true }), 685.5, 1.05, -88.4, Math.PI, { hw: 1.5, hd: 0.55, h: 1.0 });
+  addHouseProp(interiorKit.createPottedPlant(), 676.0, 1.05, -97.0, 0, { hw: 0.3, hd: 0.3, h: 1.0 });
+
+  interiorKit.addWalkableDeck(interiorCtx, {
+    minX: 673.8,
+    maxX: 690.2,
+    minZ: -99.2,
+    maxZ: -84.8,
+    y: 5.52,
+    deckColor: 0x78553a,
+    railSides: ['north', 'south', 'east', 'west'],
+    openGap: { side: 'south', min: 684.4, max: 687.0 },
+    glassRails: true,
+    neonAccent: 0x06b6d4,
+  });
+  interiorKit.addStaircase(interiorCtx, {
+    x: 682,
+    z: -83.4,
+    width: 2.2,
+    length: 7.4,
+    startY: 0.92,
+    endY: 5.52,
+    angleY: Math.PI / 2,
+    stepCount: 14,
+    materialKind: 'wood',
+    railColor: 0x06b6d4,
+  });
+  addHouseProp(interiorKit.createPatioUmbrellaTable(0x06b6d4), 680.0, 5.52, -92.0, 0, { hw: 0.7, hd: 0.7, h: 2.4 });
+  addHouseProp(interiorKit.createArmchair(0xf59e0b), 685.5, 5.52, -95.0, -Math.PI / 4, { hw: 0.45, hd: 0.45, h: 0.9 });
+
+  shopkeepers.push({
+    id: 'sol_villa',
+    name: 'Sol',
+    shopName: 'Key Leonida Villa',
+    roleLabel: 'Island Explorer Pack (Free +$250 & Full Heal)',
+    x: 685.5,
+    y: 1.05,
+    z: -86.6,
+    heading: Math.PI,
+    shirtColor: 0xfef3c7,
+    apronColor: 0x0284c7,
+    serviceType: 'villa',
+  });
+
   const stashPadMesh = new THREE.Mesh(
     new THREE.CylinderGeometry(1.6, 1.6, 0.1, 20),
     new THREE.MeshStandardMaterial({ color: 0xfbbf24, emissive: 0xf59e0b, emissiveIntensity: 1.7 })
   );
-  stashPadMesh.position.set(683, 1.08, -92);
+  stashPadMesh.position.set(680.5, 1.08, -94.0);
   worldGroup.add(stashPadMesh);
-  islandStashPads.push({ x: 683, z: -92, radius: 2.3 });
+  islandStashPads.push({ x: 680.5, z: -94.0, radius: 2.3 });
 
   // Distant Offshore Island #2: Isla Cayo Leonida (center: 940, 220) — Ancient Ruins & Treasure Island
   const cayoX = 940;
@@ -1965,6 +2541,9 @@ export function buildViceWorld(
     knockables,
     interiors,
     ramps,
+    staircases,
+    walkableFloors,
+    shopkeepers,
     roadNodes,
     skyDome,
     oceanMesh,

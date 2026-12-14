@@ -534,10 +534,11 @@ const HAIR_TONES = [0x171210, 0x2c1e16, 0x4b3121, 0x71492a, 0xa67c52, 0x3b3b40];
 const PANTS_TONES = [0x1e293b, 0x0f172a, 0x334155, 0x3f3f46, 0x78716c, 0x1e3a5f];
 
 export function createCharacterMesh(
-  preset: CharacterId | 'civilian' | 'police' | 'hunter',
+  preset: CharacterId | 'civilian' | 'police' | 'hunter' | 'shopkeeper',
   contactShadowTex: THREE.Texture,
   tintColor?: number,
-  variantSeed = 0
+  variantSeed = 0,
+  apronColor?: number
 ): CharacterRig {
   const group = new THREE.Group();
   const seed = Math.abs(Math.floor(variantSeed + (tintColor ?? 0)));
@@ -571,7 +572,7 @@ export function createCharacterMesh(
       ? 0x0284c7
       : preset === 'police'
       ? 0x1e3a8a
-      : tintColor ?? (preset === 'hunter' ? 0xb45309 : 0x64748b);
+      : tintColor ?? (preset === 'hunter' ? 0xb45309 : preset === 'shopkeeper' ? 0xf8fafc : 0x64748b);
 
   const pantsColor =
     preset === 'police'
@@ -582,6 +583,8 @@ export function createCharacterMesh(
       ? 0x334155
       : preset === 'hunter'
       ? 0x451a03
+      : preset === 'shopkeeper'
+      ? 0x1e293b
       : PANTS_TONES[seed % PANTS_TONES.length];
 
   const hairColor =
@@ -591,13 +594,14 @@ export function createCharacterMesh(
       ? 0x452c1e
       : HAIR_TONES[(seed >> 2) % HAIR_TONES.length];
 
-  const shortSleeves = (preset === 'civilian' || preset === 'hunter') && seed % 2 === 0;
+  const shortSleeves =
+    preset === 'shopkeeper' || ((preset === 'civilian' || preset === 'hunter') && seed % 2 === 0);
 
   const skinMat = new THREE.MeshStandardMaterial({ color: skinColor, roughness: 0.56, metalness: 0.02 });
   const jacketMat = new THREE.MeshStandardMaterial({ color: jacketColor, roughness: 0.68, metalness: 0.05 });
   const pantsMat = new THREE.MeshStandardMaterial({ color: pantsColor, roughness: 0.82 });
   const shoeUpperMat = new THREE.MeshStandardMaterial({
-    color: preset === 'police' ? 0x09090b : seed % 2 === 0 ? 0xf8fafc : 0x1e293b,
+    color: preset === 'police' || preset === 'shopkeeper' ? 0x09090b : seed % 2 === 0 ? 0xf8fafc : 0x1e293b,
     roughness: 0.45,
   });
   const shoeSoleMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.72 });
@@ -721,6 +725,28 @@ export function createCharacterMesh(
     roll.rotation.z = Math.PI / 2;
     roll.position.set(0, 0.49, -0.16);
     torsoGroup.add(backpack, roll);
+  } else if (preset === 'shopkeeper') {
+    const apronMat = new THREE.MeshStandardMaterial({
+      color: apronColor ?? 0x10b981,
+      roughness: 0.78,
+      metalness: 0.04,
+    });
+    const apronBib = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.38, 0.04), apronMat);
+    apronBib.position.set(0, 0.25, 0.148);
+    apronBib.castShadow = true;
+    const apronSkirt = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.26, 0.045), apronMat);
+    apronSkirt.position.set(0, -0.05, 0.138);
+    const pocket = new THREE.Mesh(
+      new THREE.BoxGeometry(0.16, 0.1, 0.02),
+      new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.75 })
+    );
+    pocket.position.set(0, 0.16, 0.168);
+    const nameTag = new THREE.Mesh(
+      new THREE.BoxGeometry(0.085, 0.038, 0.015),
+      new THREE.MeshStandardMaterial({ color: 0xfbbf24, metalness: 0.82, roughness: 0.22 })
+    );
+    nameTag.position.set(0.08, 0.38, 0.166);
+    torsoGroup.add(apronBib, apronSkirt, pocket, nameTag);
   }
 
   // Clean, Natural Head Group (No creepy bulging eyes, boxy nose, or double jaw)
@@ -788,6 +814,17 @@ export function createCharacterMesh(
     );
     capBadge.position.set(0, 0.345, 0.15);
     headGroup.add(hairTrim, cap, visor, capBadge);
+  } else if (preset === 'shopkeeper') {
+    const hairTrim = new THREE.Mesh(new THREE.SphereGeometry(0.16, 16, 12), hairMat);
+    hairTrim.scale.set(0.92, 0.98, 0.98);
+    hairTrim.position.set(0, 0.245, -0.016);
+    const visorMat = new THREE.MeshStandardMaterial({ color: apronColor ?? 0x10b981, roughness: 0.55 });
+    const band = new THREE.Mesh(new THREE.CylinderGeometry(0.154, 0.158, 0.06, 16), visorMat);
+    band.position.set(0, 0.295, 0);
+    const brim = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.018, 0.12), visorMat);
+    brim.position.set(0, 0.285, 0.13);
+    brim.rotation.x = 0.1;
+    headGroup.add(hairTrim, band, brim);
   } else if (preset === 'lucia' || (preset === 'civilian' && seed % 5 === 3)) {
     const crown = new THREE.Mesh(new THREE.SphereGeometry(0.162, 16, 14), hairMat);
     crown.scale.set(0.92, 1.0, 1.0);
@@ -926,6 +963,7 @@ export function animateCharacterRig(
   opts?: {
     cowering?: boolean;
     swimming?: boolean;
+    shopkeeperWave?: boolean;
     idleTime?: number;
     seed?: number;
   }
@@ -986,8 +1024,14 @@ export function animateCharacterRig(
   if (s < 0.05) {
     rig.leftArm.rotation.set(0.03, 0, -0.06);
     rig.leftForearm.rotation.set(-0.20, 0, 0);
-    rig.rightArm.rotation.set(0.03, 0, 0.06);
-    rig.rightForearm.rotation.set(-0.20, 0, 0);
+    if (opts?.shopkeeperWave) {
+      const wave = Math.sin(idleTime * 5.2 + seed) * 0.24;
+      rig.rightArm.rotation.set(-0.45, 0, 1.95 + wave);
+      rig.rightForearm.rotation.set(-0.65, 0, -0.25 + wave * 0.4);
+    } else {
+      rig.rightArm.rotation.set(0.03, 0, 0.06);
+      rig.rightForearm.rotation.set(-0.20, 0, 0);
+    }
   } else {
     const armAmp = THREE.MathUtils.lerp(0.36, 0.70, Math.min(1, s)) * 0.78;
     const swingL = Math.sin(walkPhase) * armAmp;

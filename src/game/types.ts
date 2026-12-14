@@ -100,6 +100,7 @@ export interface BuildingCollider {
   minZ: number;
   maxZ: number;
   height: number;
+  minY?: number;
 }
 
 export interface CircleCollider {
@@ -117,6 +118,41 @@ export interface RampTrigger {
   length: number;
   height: number;
   angleY: number;
+}
+
+export interface StaircaseZone {
+  x: number;
+  z: number;
+  width: number;
+  length: number;
+  angleY: number;
+  startY: number;
+  endY: number;
+}
+
+export interface WalkableFloorZone {
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
+  y: number;
+  thickness?: number;
+}
+
+export type ShopkeeperServiceType = 'medbay' | 'club' | 'bank' | 'cafe' | 'villa';
+
+export interface ShopkeeperSpawn {
+  id: string;
+  name: string;
+  shopName: string;
+  roleLabel: string;
+  x: number;
+  y: number;
+  z: number;
+  heading: number;
+  shirtColor: number;
+  apronColor: number;
+  serviceType: ShopkeeperServiceType;
 }
 
 export interface InteriorZone {
